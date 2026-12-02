@@ -28,4 +28,10 @@ class Settings(BaseSettings):
     # נצטרך לקרוא/לגעת ב-secret הקיים (meeting-log-env) כדי להקים את זה.
     scheduler_api_key: str = ""
 
+    # אורך מקסימלי (בשניות) של קטע אודיו שנשלח לתמלול בבקשה אחת. הקלטה
+    # ארוכה יותר מחולקת לקטעים - ראה pipeline/audio_chunks.py. כל קטע הוא
+    # לפחות בקשת Gemini אחת, כך שפגישה של שעה צורכת ~6 בקשות תמלול; אם
+    # המכסה היומית נגמרת, אפשר להגדיל (במחיר סיכון גבוה יותר ללולאות).
+    transcription_chunk_seconds: int = 600
+
 settings = Settings()

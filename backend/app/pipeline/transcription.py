@@ -3,8 +3,13 @@
 התמלול הוא זרם שטוח של קטעי דיבור - בלי זיהוי דוברים; רק טקסט וחותמות זמן.
 """
 
+import difflib
 import json
+import logging
 import mimetypes
+import os
+import re
+import tempfile
 
 from google import genai
 from google.genai import types
@@ -12,11 +17,19 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.models import TranscriptSegment
+from app.pipeline.audio_chunks import (
+    audio_duration_seconds,
+    extract_clip,
+    has_sound,
+    plan_chunks,
+)
 from app.pipeline.audio_silence import segment_is_silent
 from app.pipeline._retry import call_with_retry
 
 from app.pipeline._model import GEMINI_MAX_OUTPUT_TOKENS as _MAX_OUTPUT_TOKENS
 from app.pipeline._model import GEMINI_MODEL as _MODEL
+
+log = logging.getLogger(__name__)
 
 
 class _Segment(BaseModel):
@@ -189,6 +202,106 @@ def _segment_start(item: dict) -> float:
         return 0.0
 
 
+def _covered_until(items: list[dict]) -> float:
+    return max((_segment_end(i) for i in items), default=0.0)
+
+
+# ---------- לולאת חזרה ----------
+#
+# מודל שפה שמתמלל אודיו ארוך עלול "להיתקע" ולחזור שוב ושוב על אותו גוש
+# טקסט, ואז לסגור JSON תקין כאילו סיים. זה מה שקרה ב-2026-12-02 (ראה
+# audio_chunks.py): 4-5 דקות אמיתיות, ואחריהן אותו גוש עוד שלוש פעמים, עם
+# חותמות זמן שהמשיכו לעלות. בלי זיהוי, העותקים גם נספרים ככיסוי של ההקלטה
+# וגם מסתירים שהתמלול בעצם נעצר.
+#
+# קטע נחשב חזרה כשהטקסט שלו כבר הופיע מילה במילה, והוא חלק מרצף של לפחות
+# _REPEAT_MIN_SEGMENTS קטעים כאלה שיחד מכילים לפחות _REPEAT_MIN_WORDS מילים.
+# דיבור אמיתי חוזר על "כן", "נכון", "אוקיי" - לא על עשרים מילים ברצף, מילה
+# במילה, בכמה משפטים צמודים.
+_REPEAT_MIN_SEGMENTS = 2
+_REPEAT_MIN_WORDS = 20
+# העותק הראשון בלולאה לפעמים שונה מעט מהמקור ("אז אה, אז" מול "אז, אז").
+# קטע שצמוד לפני רצף חזרה ודומה לקטע המקביל במקור ברמה הזו - נופל גם הוא.
+_REPEAT_FUZZY_RATIO = 0.85
+
+_PUNCTUATION_RE = re.compile(r"[^\w\s]")
+
+
+def _normalize(text: str) -> str:
+    return " ".join(_PUNCTUATION_RE.sub(" ", text).lower().split())
+
+
+def _similar(a: str, b: str) -> bool:
+    return bool(a and b) and (
+        difflib.SequenceMatcher(None, a, b).ratio() >= _REPEAT_FUZZY_RATIO
+    )
+
+
+def _drop_repeated_runs(items: list[dict]) -> tuple[list[dict], bool]:
+    """מסיר רצפים שהם עותק של טקסט שכבר תומלל. מחזיר (הקטעים, האם הוסר משהו).
+
+    משמש גם לחפיפה בגבול של בקשת המשך (המודל חוזר על משפט או שניים שכבר
+    היו, בחותמת זמן מאוחרת מעט) - אותו טיפול בדיוק: המקור נשאר, העותק נופל,
+    ומה שבא אחריו נשמר.
+    """
+    norms = [_normalize(str(item.get("text", ""))) for item in items]
+    first_seen: dict[str, int] = {}
+    source: list[int | None] = [None] * len(items)
+    for index, norm in enumerate(norms):
+        if not norm:
+            continue
+        if norm in first_seen:
+            source[index] = first_seen[norm]
+        else:
+            first_seen[norm] = index
+
+    drop: set[int] = set()
+    index = 0
+    while index < len(items):
+        if source[index] is None:
+            index += 1
+            continue
+        end = index
+        while end < len(items) and source[end] is not None:
+            end += 1
+        words = sum(len(norms[k].split()) for k in range(index, end))
+        if end - index >= _REPEAT_MIN_SEGMENTS and words >= _REPEAT_MIN_WORDS:
+            drop.update(range(index, end))
+            before, mirror = index - 1, source[index] - 1
+            while 0 <= mirror < before and before not in drop and _similar(
+                norms[before], norms[mirror]
+            ):
+                drop.add(before)
+                before, mirror = before - 1, mirror - 1
+        index = end
+
+    if not drop:
+        return items, False
+    return [item for k, item in enumerate(items) if k not in drop], True
+
+
+# ---------- כיסוי עד סוף האודיו ----------
+
+# זנב לא מתומלל קצר מזה לא נבדק בכלל: המשפט האחרון מסתיים בדרך כלל כמה
+# שניות לפני שלוחצים "עצור".
+_TAIL_GRACE_SECONDS = 20.0
+
+
+def _reached_end(
+    audio_path: str, covered_seconds: float, expected_seconds: float | None
+) -> bool:
+    """האם התמלול הגיע לסוף האודיו - או שמה שנשאר אחריו הוא שקט.
+
+    עד 2026-12-02 תשובה שהסתיימה ב-STOP נחשבה תמיד לתמלול שלם. זה בדיוק
+    החור שדרכו פגישה בת שעה נשמרה עם תמלול של 5 דקות.
+    """
+    if expected_seconds is None:
+        return True  # אין אורך ידוע (ffprobe נכשל) - אין מול מה לבדוק
+    if expected_seconds - covered_seconds <= _TAIL_GRACE_SECONDS:
+        return True
+    return not has_sound(audio_path, covered_seconds, expected_seconds)
+
+
 def _transcribe_in_full(
     *,
     audio_path: str,
@@ -196,6 +309,7 @@ def _transcribe_in_full(
     schema_hint: str,
     response_schema,
     client: genai.Client | None = None,
+    expected_seconds: float | None = None,
 ) -> list[dict]:
     """מתמלל קובץ שלם, גם כשהתשובה לא נכנסת לבקשה אחת.
 
@@ -210,6 +324,10 @@ def _transcribe_in_full(
     לא משתחרר עד שה-GC מגיע אליו) הוא בדיוק מה שחרג ממכסת הזיכרון של
     Cloud Run והפיל הקלטה שלמה ב-2026-08-16 (מכסה 512MiB, שימוש בפועל
     671MiB, 47 שניות אחרי תחילת התמלול).
+
+    [expected_seconds] הוא אורך הקובץ. כשהוא ידוע, תשובה שהסתיימה כרגיל
+    (STOP) אבל לא הגיעה לסוף האודיו - בזמן שנשאר שם קול - נחשבת לתמלול
+    שנעצר מוקדם ומקבלת בקשת המשך, בדיוק כמו תשובה קטועה.
     """
     client = client or genai.Client(api_key=settings.gemini_api_key)
     uploaded_file = client.files.upload(
@@ -220,6 +338,9 @@ def _transcribe_in_full(
     collected: list[dict] = []
     covered_seconds = 0.0
     complete = False
+    # למה נשלחה בקשת ההמשך הנוכחית: "truncated" (התשובה הקודמת נקטעה) או
+    # "coverage" (הקודמת הסתיימה כרגיל אבל לא הגיעה לסוף האודיו).
+    pending: str | None = None
 
     for round_index in range(_MAX_CONTINUATIONS):
         prompt = schema_hint
@@ -247,21 +368,47 @@ def _transcribe_in_full(
         fresh = [item for item in items if _segment_start(item) > floor]
 
         if fresh:
-            collected.extend(fresh)
-            covered_seconds = max(covered_seconds, max(_segment_end(i) for i in fresh))
+            candidate = collected + fresh
         else:
-            # אף קטע חדש. או שהמודל התעלם מבקשת ההמשך והתחיל לתמלל מחדש
-            # מההתחלה - ואז התשובה הזו היא ניסיון שלם יותר, ומחליפה את מה
-            # שבידינו - או שהוא נתקע ומחזיר את אותו זנב, ואז אין טעם בעוד סבב.
-            restart_coverage = max((_segment_end(i) for i in items), default=0.0)
-            if restart_coverage <= covered_seconds:
-                break
-            collected = list(items)
-            covered_seconds = restart_coverage
+            # המודל התעלם מבקשת ההמשך והתחיל לתמלל מחדש מההתחלה. אם הפעם
+            # הוא הגיע רחוק יותר - בלי לספור עותקים של לולאה - זה ניסיון שלם
+            # יותר, והוא מחליף את מה שבידינו.
+            restarted, _ = _drop_repeated_runs(list(items))
+            candidate = (
+                restarted if _covered_until(restarted) > covered_seconds else collected
+            )
 
-        if not truncated:
+        candidate, looped = _drop_repeated_runs(candidate)
+        if looped:
+            log.warning(
+                "transcription round %d repeated earlier text; dropped the copies "
+                "(real coverage %.0fs)", round_index, _covered_until(candidate),
+            )
+        new_covered = _covered_until(candidate)
+        progressed = new_covered > covered_seconds
+        collected, covered_seconds = candidate, new_covered
+
+        if pending is not None and not progressed:
+            # בקשת ההמשך לא הוסיפה כלום. אחרי קטיעה, או כשהמודל רק חזר על
+            # עצמו - הוא תקוע, ואין טעם בעוד סבב. אבל אחרי תשובה שלמה שפשוט
+            # לא הגיעה לסוף, תשובה נקייה בלי שום דבר חדש היא המודל שאומר
+            # שאין שם עוד דיבור (רעש רקע, מוזיקה) - וזה תמלול שלם.
+            complete = pending == "coverage" and not truncated and not looped
+            break
+
+        if truncated:
+            pending = "truncated"
+            continue
+
+        if _reached_end(audio_path, covered_seconds, expected_seconds):
             complete = True
             break
+
+        log.warning(
+            "transcription stopped at %.0fs of %.0fs while audio continues; "
+            "requesting continuation", covered_seconds, expected_seconds,
+        )
+        pending = "coverage"
 
     if not complete:
         # תמלול חלקי **אסור** שייראה כהצלחה: הקלטה שנשמרה כ"done" עם חצי
@@ -269,17 +416,78 @@ def _transcribe_in_full(
         # ידוע שזה מה שקרה. כישלון גלוי מגיע להיסטוריה ולניסיון חוזר
         # (ראה main.py ו-_run_recording_pipeline).
         raise IncompleteTranscriptError(
-            f"התמלול נקטע ולא הושלם גם אחרי {_MAX_CONTINUATIONS} בקשות המשך - "
+            f"התמלול לא הגיע לסוף האודיו גם אחרי {round_index + 1} בקשות - "
             f"הושלמו {covered_seconds / 60:.1f} דקות ב-{len(collected)} קטעים"
         )
 
     return collected
 
 
+def _transcribe_audio(
+    *,
+    audio_path: str,
+    system_prompt: str,
+    schema_hint: str,
+    response_schema,
+    client: genai.Client | None = None,
+) -> list[dict]:
+    """מתמלל הקלטה בכל אורך: קצרה בבקשה אחת, ארוכה בקטעים (ראה
+    audio_chunks.py). חותמות הזמן בפלט נמדדות תמיד מתחילת ההקלטה כולה."""
+    client = client or genai.Client(api_key=settings.gemini_api_key)
+    request = dict(
+        system_prompt=system_prompt,
+        schema_hint=schema_hint,
+        response_schema=response_schema,
+        client=client,
+    )
+
+    duration = audio_duration_seconds(audio_path)
+    spans = (
+        plan_chunks(audio_path, duration, settings.transcription_chunk_seconds)
+        if duration
+        else []
+    )
+
+    if len(spans) <= 1:
+        items = _transcribe_in_full(
+            audio_path=audio_path, expected_seconds=duration, **request
+        )
+    else:
+        items = []
+        with tempfile.TemporaryDirectory(prefix="meetingscribe_chunks_") as tmp_dir:
+            for index, (start, end) in enumerate(spans):
+                chunk_path = os.path.join(tmp_dir, f"chunk_{index}.m4a")
+                extract_clip(audio_path, start, end, chunk_path)
+                try:
+                    chunk_items = _transcribe_in_full(
+                        audio_path=chunk_path, expected_seconds=end - start, **request
+                    )
+                except IncompleteTranscriptError as e:
+                    raise IncompleteTranscriptError(
+                        f"קטע {index + 1} מתוך {len(spans)} "
+                        f"(דקות {start / 60:.1f}-{end / 60:.1f}): {e}"
+                    ) from e
+                items.extend(
+                    {
+                        **item,
+                        "start_seconds": start + _segment_start(item),
+                        "end_seconds": start + _segment_end(item),
+                    }
+                    for item in chunk_items
+                )
+                os.remove(chunk_path)
+
+    if not any(str(item.get("text", "")).strip() for item in items):
+        # הקלטה שלמה בלי אף מילה נכשלה גם קודם (כתמלול "תקוע"); נשמר במפורש,
+        # כי קטע שקט בודד באמצע פגישה כן מותר שיחזור ריק.
+        raise IncompleteTranscriptError("לא תומלל אף קטע דיבור בהקלטה")
+    return items
+
+
 def transcribe_meeting(
     audio_path: str, client: genai.Client | None = None
 ) -> list[TranscriptSegment]:
-    items = _transcribe_in_full(
+    items = _transcribe_audio(
         audio_path=audio_path,
         system_prompt=_SYSTEM_PROMPT,
         schema_hint=_SCHEMA_HINT.format(language_rule=_LANGUAGE_RULE),
@@ -325,7 +533,7 @@ def transcribe_single_channel(
     פעמיים ברצף (ערוץ שלי, ערוץ שני), ו-process_call_recording מעביר לשתי
     הקריאות את אותו לקוח כדי שרק חיבור HTTP אחד יהיה חי בו-זמנית.
     """
-    items = _transcribe_in_full(
+    items = _transcribe_audio(
         audio_path=audio_path,
         system_prompt=_SINGLE_CHANNEL_SYSTEM_PROMPT,
         schema_hint=_SINGLE_CHANNEL_SCHEMA_HINT.format(language_rule=_LANGUAGE_RULE),
