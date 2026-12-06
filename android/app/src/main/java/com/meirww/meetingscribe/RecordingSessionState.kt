@@ -24,6 +24,8 @@ object RecordingSessionState {
     private const val KEY_SESSION_DIR = "session_dir"
     private const val KEY_ALIVE_AT = "alive_at"
     private const val KEY_STARTED_AT = "started_at"
+    private const val KEY_PAUSED_AT = "paused_at"
+    private const val KEY_PAUSED_TOTAL = "paused_total"
 
     /**
      * כמה זמן הקלטה נחשבת חיה בלי דופק. חידוש אחרי הריגת תהליך קורה תוך
@@ -59,7 +61,52 @@ object RecordingSessionState {
             .remove(KEY_SESSION_DIR)
             .remove(KEY_ALIVE_AT)
             .remove(KEY_STARTED_AT)
+            .remove(KEY_PAUSED_AT)
+            .remove(KEY_PAUSED_TOTAL)
             .commit()
+    }
+
+    /**
+     * השהיה: נשמרת על הדיסק כדי שהמיקרופון לא ייפתח מחדש אם המערכת הורגת את
+     * השירות בזמן ההשהיה (ראה RecordingService.resumeAfterKill).
+     */
+    fun markPaused(context: Context) {
+        val prefs = prefs(context)
+        if (prefs.contains(KEY_PAUSED_AT)) return
+        prefs.edit().putLong(KEY_PAUSED_AT, System.currentTimeMillis()).commit()
+    }
+
+    /** מסיים השהיה ומוסיף את משכה לסכום ההשהיות, שאינו נספר בשעון ההקלטה. */
+    fun markResumed(context: Context) {
+        val prefs = prefs(context)
+        val pausedAt = prefs.getLong(KEY_PAUSED_AT, -1L)
+        if (pausedAt <= 0) return
+        val total = prefs.getLong(KEY_PAUSED_TOTAL, 0L) +
+            (System.currentTimeMillis() - pausedAt).coerceAtLeast(0L)
+        prefs.edit().remove(KEY_PAUSED_AT).putLong(KEY_PAUSED_TOTAL, total).commit()
+    }
+
+    fun isPaused(context: Context): Boolean = prefs(context).contains(KEY_PAUSED_AT)
+
+    /**
+     * משך ההקלטה בפועל: מתחילת הפגישה, בלי זמן ההשהיות. מוקפא בזמן השהיה.
+     * null כשאין הקלטה פעילה שנרשם לה זמן התחלה.
+     */
+    fun elapsedMillis(context: Context): Long? {
+        val prefs = prefs(context)
+        val startedAt = prefs.getLong(KEY_STARTED_AT, -1L).takeIf { it > 0 } ?: return null
+        val now = System.currentTimeMillis()
+        val pausedAt = prefs.getLong(KEY_PAUSED_AT, -1L)
+        val pausedNow = if (pausedAt > 0) now - pausedAt else 0L
+        return (now - startedAt - prefs.getLong(KEY_PAUSED_TOTAL, 0L) - pausedNow)
+            .coerceAtLeast(0L)
+    }
+
+    /** נקודת ההתחלה לשעון עצר שרץ רק בזמן הקלטה: ההתחלה פלוס ההשהיות שחלפו. */
+    fun chronometerBaseMillis(context: Context): Long? {
+        val prefs = prefs(context)
+        val startedAt = prefs.getLong(KEY_STARTED_AT, -1L).takeIf { it > 0 } ?: return null
+        return startedAt + prefs.getLong(KEY_PAUSED_TOTAL, 0L)
     }
 
     /**

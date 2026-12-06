@@ -91,6 +91,14 @@ class RecordingManager(private val context: Context) {
     @Volatile
     private var sessionActive = false
 
+    /**
+     * המשתמש השהה: המיקרופון משוחרר ושום קטע לא נפתח (לא ע"י הכלב השומר ולא
+     * ע"י סיום שיחה) עד [resume]. ה-session עצמו נשאר פתוח וממשיך לאותה תיקייה.
+     */
+    @Volatile
+    var isPaused = false
+        private set
+
     /** אנחנו באמת כותבים אודיו ברגע זה. */
     @Volatile
     var isCapturing = false
@@ -108,8 +116,13 @@ class RecordingManager(private val context: Context) {
      * ה-session נפתח, [Listener.onCaptureInterrupted] מדווח שממתינים, והכלב
      * השומר ימשיך לנסות עד שהמיקרופון יתפנה.
      */
-    fun startRecording(listener: Listener? = null, resumeFrom: File? = null): File? {
+    fun startRecording(
+        listener: Listener? = null,
+        resumeFrom: File? = null,
+        startPaused: Boolean = false,
+    ): File? {
         this.listener = listener
+        isPaused = startPaused
 
         val dir = resumeFrom?.takeIf { it.isDirectory } ?: File(
             context.getExternalFilesDir(RecordingRecovery.RECORDINGS_DIR),
@@ -131,13 +144,35 @@ class RecordingManager(private val context: Context) {
         sessionActive = true
         lastHeartbeatMs = System.currentTimeMillis()
 
-        isCapturing = startSegment()
-        if (!isCapturing) {
+        // חידוש אחרי הריגה בזמן השהיה: לא פותחים מיקרופון.
+        isCapturing = if (startPaused) false else startSegment()
+        if (!isCapturing && !startPaused) {
             Log.w(TAG, "startRecording: mic busy, waiting for it to free up")
             listener?.onCaptureInterrupted()
         }
         watchdogHandler.postDelayed(watchdog, RETRY_INTERVAL_MS)
         return dir
+    }
+
+    /** משהה: סוגר את הקטע הנוכחי ומשחרר את המיקרופון. ה-session נשאר פתוח. */
+    fun pause() {
+        if (!sessionActive || isPaused) return
+        isPaused = true
+        watchdogHandler.post {
+            finalizeSegment()
+            isCapturing = false
+        }
+    }
+
+    /** ממשיך את אותה הקלטה: קטע חדש באותה תיקייה, שמתאחד עם הקודמים בסוף. */
+    fun resume() {
+        if (!sessionActive || !isPaused) return
+        watchdogHandler.post {
+            if (!sessionActive || !isPaused) return@post
+            isPaused = false
+            isCapturing = startSegment()
+            if (!isCapturing) listener?.onCaptureInterrupted()
+        }
     }
 
     /**
@@ -148,6 +183,7 @@ class RecordingManager(private val context: Context) {
     fun stopRecording(): File? {
         sessionActive = false
         isCapturing = false
+        isPaused = false
         watchdogHandler.removeCallbacks(watchdog)
         finalizeSegment()
         listener = null
@@ -172,9 +208,9 @@ class RecordingManager(private val context: Context) {
      * המיקרופון מבטיחה שממשיכים להקליט אודיו אמיתי ולא דממה.
      */
     fun rollSegment() {
-        if (!sessionActive) return
+        if (!sessionActive || isPaused) return
         watchdogHandler.post {
-            if (!sessionActive) return@post
+            if (!sessionActive || isPaused) return@post
             finalizeSegment()
             isCapturing = startSegment()
             if (!isCapturing) listener?.onCaptureInterrupted()
@@ -196,7 +232,7 @@ class RecordingManager(private val context: Context) {
     private val watchdog = object : Runnable {
         override fun run() {
             if (!sessionActive) return
-            if (!isCapturing) {
+            if (!isCapturing && !isPaused) {
                 if (startSegment()) {
                     isCapturing = true
                     Log.i(TAG, "watchdog: microphone reacquired, recording resumed")

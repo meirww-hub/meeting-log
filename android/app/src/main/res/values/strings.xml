@@ -8,6 +8,9 @@
     <string name="title_hint">כותרת הפגישה (אופציונלי)</string>
     <string name="status_idle">מוכן להקלטה</string>
     <string name="status_recording">מקליט...</string>
+    <string name="status_paused">ההקלטה מושהית - לחץ על ▶ כדי להמשיך באותה הקלטה</string>
+    <string name="pause_recording">השהה הקלטה</string>
+    <string name="resume_recording">המשך הקלטה</string>
     <string name="status_recording_waiting_mic">ממתין למיקרופון (שיחה פעילה) - ההקלטה תתחדש לבד</string>
     <string name="status_uploading">מעלה ומעבד...</string>
     <string name="status_saved_waiting_send">ההקלטה נשמרה. לחץ על "שלח לעיבוד" כדי לעבד אותה.</string>

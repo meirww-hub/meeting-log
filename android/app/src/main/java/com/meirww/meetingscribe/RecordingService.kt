@@ -33,6 +33,8 @@ class RecordingService : Service() {
     companion object {
         private const val ACTION_START = "com.meirww.meetingscribe.action.START_RECORDING"
         private const val ACTION_STOP = "com.meirww.meetingscribe.action.STOP_RECORDING"
+        private const val ACTION_PAUSE = "com.meirww.meetingscribe.action.PAUSE_RECORDING"
+        private const val ACTION_RESUME = "com.meirww.meetingscribe.action.RESUME_RECORDING"
         private const val EXTRA_TITLE = "title"
         private const val CHANNEL_ID = "active_recording"
         private const val NOTIFICATION_ID = 42
@@ -56,6 +58,15 @@ class RecordingService : Service() {
         const val ACTION_CAPTURE_STATE = "com.meirww.meetingscribe.action.CAPTURE_STATE"
         const val EXTRA_CAPTURING = "capturing"
 
+        /** משודר כשההקלטה הושהתה או חודשה על ידי המשתמש. */
+        const val ACTION_PAUSE_STATE = "com.meirww.meetingscribe.action.PAUSE_STATE"
+        const val EXTRA_PAUSED = "paused"
+
+        /** המשתמש השהה (המיקרופון משוחרר, אותה הקלטה ממשיכה בהמשך). */
+        @Volatile
+        var isPaused = false
+            private set
+
         var isRecording = false
             private set
 
@@ -70,11 +81,10 @@ class RecordingService : Service() {
         fun currentWatchStatus(context: Context): WatchStatus {
             val pending = RecordingRecovery.pendingCount(context)
             if (!isRecording) return WatchStatus(WatchState.IDLE, pendingCount = pending)
-            val now = System.currentTimeMillis()
-            val startedAt = RecordingSessionState.startedAtMillis(context) ?: now
             return WatchStatus(
+                // לשעון אין מצב "מושהה" - הוא מציג המתנה, וכפתור העצירה נשאר.
                 state = if (capturing) WatchState.RECORDING else WatchState.WAITING_MIC,
-                elapsedMs = (now - startedAt).coerceAtLeast(0L),
+                elapsedMs = RecordingSessionState.elapsedMillis(context) ?: 0L,
                 pendingCount = pending,
             )
         }
@@ -83,6 +93,20 @@ class RecordingService : Service() {
             if (isRecording) return
             val intent = Intent(context, RecordingService::class.java).setAction(ACTION_START)
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun pause(context: Context) {
+            if (!isRecording || isPaused) return
+            context.startService(
+                Intent(context, RecordingService::class.java).setAction(ACTION_PAUSE)
+            )
+        }
+
+        fun resume(context: Context) {
+            if (!isRecording || !isPaused) return
+            context.startService(
+                Intent(context, RecordingService::class.java).setAction(ACTION_RESUME)
+            )
         }
 
         /**
@@ -128,6 +152,8 @@ class RecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> handleStop(intent.getStringExtra(EXTRA_TITLE).orEmpty())
+            ACTION_PAUSE -> handlePause()
+            ACTION_RESUME -> handleResume()
             // הדרך היחידה לפתוח מיקרופון ביוזמה: לחיצה על כפתור ההקלטה.
             ACTION_START -> handleStart()
             // intent ריק = המערכת הרגה את השירות והחזירה אותו (START_STICKY).
@@ -165,8 +191,10 @@ class RecordingService : Service() {
             return
         }
 
-        Log.i(TAG, "resuming into ${resumeDir.name} - the meeting stays one recording")
-        handleStart(resumeDir)
+        // הושהתה לפני ההריגה - חוזרים למצב מושהה, בלי לפתוח מיקרופון.
+        val wasPaused = RecordingSessionState.isPaused(this)
+        Log.i(TAG, "resuming into ${resumeDir.name} paused=$wasPaused - the meeting stays one recording")
+        handleStart(resumeDir, startPaused = wasPaused)
     }
 
     fun currentAmplitude(): Int = if (isRecording) recordingManager.currentAmplitude() else 0
@@ -175,7 +203,7 @@ class RecordingService : Service() {
     fun isCapturing(): Boolean = isRecording && recordingManager.isCapturing
 
     /** [resumeFrom] - תיקיית session קיימת שיש להמשיך לכתוב אליה, ראה [resumeAfterKill]. */
-    private fun handleStart(resumeFrom: File? = null) {
+    private fun handleStart(resumeFrom: File? = null, startPaused: Boolean = false) {
         Log.d(TAG, "handleStart isRecording=$isRecording resume=${resumeFrom?.name}")
         if (isRecording) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -194,7 +222,7 @@ class RecordingService : Service() {
 
         startForeground(NOTIFICATION_ID, buildNotification(capturing = true))
 
-        val sessionDir = recordingManager.startRecording(captureListener, resumeFrom)
+        val sessionDir = recordingManager.startRecording(captureListener, resumeFrom, startPaused)
         if (sessionDir == null) {
             Log.e(TAG, "handleStart: cannot open a recording session (storage?)")
             RecordingSessionState.clear(this)
@@ -213,11 +241,57 @@ class RecordingService : Service() {
         // רק בפתיחה טרייה - חידוש אחרי הריגה לא זז מהזמן האמיתי שהפגישה התחילה בו.
         RecordingSessionState.recordStartTimeIfAbsent(this)
         isRecording = true
-        acquireWakeLock()
+        isPaused = startPaused
         registerPhoneStateReceiver()
+        if (startPaused) {
+            capturing = false
+            getSystemService(NotificationManager::class.java)
+                ?.notify(NOTIFICATION_ID, buildNotification(capturing = false))
+            WatchSync.publish(applicationContext, currentWatchStatus(applicationContext))
+            return
+        }
+        acquireWakeLock()
         capturing = recordingManager.isCapturing
         if (!capturing) onCaptureStateChanged(capturing = false)
         else WatchSync.publish(applicationContext, currentWatchStatus(applicationContext))
+    }
+
+    /**
+     * השהיה: סוגרת את הקטע, משחררת את המיקרופון ואת ה-wakelock ומשאירה את
+     * ה-session פתוח. המשך (ראה [handleResume]) כותב לאותה תיקייה, ולכן
+     * הכול מתאחד לתמלול אחד וסיכום אחד.
+     */
+    private fun handlePause() {
+        if (!isRecording) { stopSelf(); return }
+        if (isPaused) return
+        RecordingSessionState.markPaused(this)
+        isPaused = true
+        capturing = false
+        recordingManager.pause()
+        releaseWakeLock()
+        publishPauseState()
+    }
+
+    private fun handleResume() {
+        if (!isRecording) { stopSelf(); return }
+        if (!isPaused) return
+        RecordingSessionState.markResumed(this)
+        isPaused = false
+        acquireWakeLock()
+        recordingManager.resume()
+        // המיקרופון נפתח בחוט הכלב השומר; אם הוא תפוס (שיחה) הכלב ימשיך לנסות
+        // והמצב יתעדכן ב-onCaptureResumed.
+        capturing = true
+        publishPauseState()
+    }
+
+    private fun publishPauseState() {
+        getSystemService(NotificationManager::class.java)
+            ?.notify(NOTIFICATION_ID, buildNotification(capturing))
+        sendBroadcast(
+            Intent(ACTION_PAUSE_STATE).setPackage(packageName).putExtra(EXTRA_PAUSED, isPaused)
+        )
+        WatchSync.publish(applicationContext, currentWatchStatus(applicationContext))
     }
 
     private fun handleStop(title: String) {
@@ -232,6 +306,7 @@ class RecordingService : Service() {
 
         val sessionDir = recordingManager.stopRecording()
         isRecording = false
+        isPaused = false
         capturing = false
         unregisterPhoneStateReceiver()
         releaseWakeLock()
@@ -259,6 +334,7 @@ class RecordingService : Service() {
             // תשלים אותו, במקום שההקלטה תיעלם.
             runCatching { recordingManager.stopRecording() }
             isRecording = false
+            isPaused = false
             capturing = false
             unregisterPhoneStateReceiver()
             releaseWakeLock()
@@ -270,7 +346,8 @@ class RecordingService : Service() {
     }
 
     private fun onCaptureStateChanged(capturing: Boolean) {
-        if (!isRecording) return
+        // בהשהיה אין "ממתין למיקרופון" - ההשהיה היא הסיבה היחידה לשקט.
+        if (!isRecording || isPaused) return
         RecordingService.capturing = capturing
         WatchSync.publish(applicationContext, currentWatchStatus(applicationContext))
         getSystemService(NotificationManager::class.java)
@@ -355,16 +432,32 @@ class RecordingService : Service() {
             .setSmallIcon(R.drawable.ic_mic)
             .setContentTitle("מקליט פגישה")
             .setContentText(
-                if (capturing) "ההקלטה פעילה ברקע"
-                else "המיקרופון תפוס בשיחה - ההקלטה תתחדש אוטומטית"
+                when {
+                    isPaused -> "ההקלטה מושהית - המיקרופון סגור"
+                    capturing -> "ההקלטה פעילה ברקע"
+                    else -> "המיקרופון תפוס בשיחה - ההקלטה תתחדש אוטומטית"
+                }
             )
             .setOngoing(true)
             .setContentIntent(openPendingIntent)
+            .addAction(
+                0,
+                if (isPaused) "המשך" else "השהה",
+                PendingIntent.getService(
+                    this, 1,
+                    Intent(this, RecordingService::class.java)
+                        .setAction(if (isPaused) ACTION_RESUME else ACTION_PAUSE),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
             .addAction(0, "עצור", stopPendingIntent)
             // שעון עצר של המערכת - מציג את משך ההקלטה גם כשהמסך כבוי או
             // האפליקציה סגורה, בלי שאנחנו צריכים לרענן אותו בעצמנו.
-            .setUsesChronometer(true)
-            .setWhen(RecordingSessionState.startedAtMillis(this) ?: System.currentTimeMillis())
+            // בהשהיה השעון נעצר; אחרי המשך הוא מתחיל מחדש בלי זמן ההשהיות.
+            .setUsesChronometer(!isPaused)
+            .setWhen(
+                RecordingSessionState.chronometerBaseMillis(this) ?: System.currentTimeMillis()
+            )
             .build()
     }
 

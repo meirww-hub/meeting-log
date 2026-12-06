@@ -48,9 +48,9 @@ class MainActivity : AppCompatActivity() {
     private val elapsedTicker = object : Runnable {
         override fun run() {
             if (!isRecording) return
-            val startedAt = RecordingSessionState.startedAtMillis(applicationContext)
-            if (startedAt != null) {
-                binding.timerText.text = formatElapsed(System.currentTimeMillis() - startedAt)
+            // בלי זמן ההשהיות, ומוקפא בזמן השהיה.
+            RecordingSessionState.elapsedMillis(applicationContext)?.let {
+                binding.timerText.text = formatElapsed(it)
             }
             mainHandler.postDelayed(this, 1000L)
         }
@@ -113,9 +113,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val captureStateReceiver = object : BroadcastReceiver() {
+    private val pauseStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (!isRecording) return
+            applyPauseUi(intent.getBooleanExtra(RecordingService.EXTRA_PAUSED, false))
+        }
+    }
+
+    private val captureStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!isRecording || RecordingService.isPaused) return
             val capturing = intent.getBooleanExtra(RecordingService.EXTRA_CAPTURING, true)
             if (capturing) {
                 binding.statusText.text = getString(R.string.status_recording)
@@ -152,6 +159,10 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        binding.pauseButton.setOnClickListener {
+            if (RecordingService.isPaused) RecordingService.resume(applicationContext)
+            else RecordingService.pause(applicationContext)
+        }
         binding.recordButton.setOnClickListener {
             if (isRecording) stopRecording() else ensurePermissionAndRecord()
         }
@@ -181,6 +192,7 @@ class MainActivity : AppCompatActivity() {
         registerLocal(recordingFailedReceiver, RecordingService.ACTION_RECORDING_FAILED)
         registerLocal(captureStateReceiver, RecordingService.ACTION_CAPTURE_STATE)
         registerLocal(recordingStoppedReceiver, RecordingService.ACTION_RECORDING_STOPPED)
+        registerLocal(pauseStateReceiver, RecordingService.ACTION_PAUSE_STATE)
     }
 
     private fun registerLocal(receiver: BroadcastReceiver, action: String) {
@@ -206,6 +218,7 @@ class MainActivity : AppCompatActivity() {
         unregisterReceiver(recordingFailedReceiver)
         unregisterReceiver(captureStateReceiver)
         unregisterReceiver(recordingStoppedReceiver)
+        unregisterReceiver(pauseStateReceiver)
     }
 
     /**
@@ -220,7 +233,10 @@ class MainActivity : AppCompatActivity() {
         }
         // הקלטה יכולה להיות פעילה אך ממתינה למיקרופון (שיחה) - חוזרים למסך
         // ורואים את המצב האמיתי ולא "מקליט..." מטעה.
-        if (actuallyRecording && boundService?.isCapturing() == false) {
+        if (actuallyRecording) applyPauseUi(RecordingService.isPaused)
+        if (actuallyRecording && !RecordingService.isPaused &&
+            boundService?.isCapturing() == false
+        ) {
             binding.statusText.text = getString(R.string.status_recording_waiting_mic)
             binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
         }
@@ -352,6 +368,26 @@ class MainActivity : AppCompatActivity() {
         binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.accent_cyan))
     }
 
+    /** מצב ההשהיה של מסך ההקלטה: כפתור השהה/המשך, טקסט, אקולייזר ופעימה. */
+    private fun applyPauseUi(paused: Boolean) {
+        binding.pauseButton.visibility = View.VISIBLE
+        if (paused) {
+            binding.pauseIcon.setImageResource(R.drawable.ic_play)
+            binding.pauseIcon.contentDescription = getString(R.string.resume_recording)
+            binding.statusText.text = getString(R.string.status_paused)
+            binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+            binding.equalizerView.setRecording(false)
+            stopPulse()
+        } else {
+            binding.pauseIcon.setImageResource(R.drawable.ic_pause)
+            binding.pauseIcon.contentDescription = getString(R.string.pause_recording)
+            binding.statusText.text = getString(R.string.status_recording)
+            binding.statusText.setTextColor(ContextCompat.getColor(this, R.color.record_active))
+            binding.equalizerView.setRecording(true)
+            startPulse()
+        }
+    }
+
     private fun applyRecordingUi() {
         binding.recordButton.setBackgroundResource(R.drawable.bg_record_button_active)
         binding.recordIcon.setImageResource(R.drawable.ic_stop)
@@ -364,6 +400,8 @@ class MainActivity : AppCompatActivity() {
         binding.timerText.visibility = View.VISIBLE
         mainHandler.post(elapsedTicker)
         startPulse()
+        binding.pauseButton.visibility = View.VISIBLE
+        applyPauseUi(RecordingService.isPaused)
     }
 
     private fun applyIdleUi() {
@@ -378,6 +416,7 @@ class MainActivity : AppCompatActivity() {
         binding.timerText.visibility = View.GONE
         mainHandler.removeCallbacks(elapsedTicker)
         stopPulse()
+        binding.pauseButton.visibility = View.GONE
     }
 
     private fun startPulse() {

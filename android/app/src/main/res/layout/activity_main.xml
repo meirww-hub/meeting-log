@@ -168,6 +168,30 @@
         </FrameLayout>
     </FrameLayout>
 
+    <!-- השהיה/המשך של ההקלטה הנוכחית; מוצג רק בזמן הקלטה. -->
+    <FrameLayout
+        android:id="@+id/pauseButton"
+        android:layout_width="64dp"
+        android:layout_height="64dp"
+        android:background="@drawable/bg_record_button_idle"
+        android:foreground="?attr/selectableItemBackgroundBorderless"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone"
+        app:layout_constraintTop_toTopOf="@id/recordButtonRing"
+        app:layout_constraintBottom_toBottomOf="@id/recordButtonRing"
+        app:layout_constraintStart_toEndOf="@id/recordButtonRing"
+        android:layout_marginStart="28dp">
+
+        <ImageView
+            android:id="@+id/pauseIcon"
+            android:layout_width="28dp"
+            android:layout_height="28dp"
+            android:layout_gravity="center"
+            android:src="@drawable/ic_pause"
+            android:contentDescription="@string/pause_recording" />
+    </FrameLayout>
+
     <LinearLayout
         android:id="@+id/uploadButton"
         android:layout_width="0dp"
