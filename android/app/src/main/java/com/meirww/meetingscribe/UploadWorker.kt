@@ -69,6 +69,13 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
          */
         const val KEY_RECORDED_AT_MILLIS = "recorded_at_millis"
 
+        /**
+         * true כשההעלאה באה מייבוא אוטומטי של שיחה מ-cally (ולא מלחיצה של
+         * המשתמש). ראה [ReadyNotificationPolicy] - ייבוא מחדש של שיחה ישנה לא
+         * מקפיץ התראה.
+         */
+        const val KEY_IS_CALL_IMPORT = "is_call_import"
+
         // אפליקציה חד-משתמשית (הדרייב האישי של הבעלים) - אין צורך בזיהוי
         // ריבוי-משתמשים כרגע.
         private const val OWNER_USER_ID = "primary_user"
@@ -167,8 +174,25 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
                 val body = response.body?.string().orEmpty()
                 val recordingId = Regex("\"recording_id\"\\s*:\\s*\"([^\"]+)\"")
                     .find(body)?.groupValues?.get(1).orEmpty()
+                // השרת מסמן "duplicate" כשהמקור כבר קיים אצלו ולא עובד מחדש; בלי
+                // הבדיקה הזו הוא נראה כ"done" מיידי והקפיץ התראה על הקלטה ישנה.
+                val isDuplicate = Regex("\"duplicate\"\\s*:\\s*true").containsMatchIn(body)
+                val trackStatus = ReadyNotificationPolicy.shouldTrackStatus(
+                    isDuplicate = isDuplicate,
+                    isCallImport = inputData.getBoolean(KEY_IS_CALL_IMPORT, false),
+                    recordedAtMillis = recordedAtMillis,
+                    nowMillis = System.currentTimeMillis(),
+                )
+                Log.i(
+                    TAG,
+                    "uploaded id=$recordingId duplicate=$isDuplicate " +
+                        "callImport=${inputData.getBoolean(KEY_IS_CALL_IMPORT, false)} " +
+                        "recordedAt=$recordedAtMillis notify=$trackStatus"
+                )
                 if (recordingId.isNotBlank()) {
-                    RecordingStatusWorker.schedule(applicationContext, recordingId, notificationLabel)
+                    if (trackStatus) {
+                        RecordingStatusWorker.schedule(applicationContext, recordingId, notificationLabel)
+                    }
                     // קושר את ההקלטה בשרת לשיחה שממנה הגיעה, כדי ש"נסה לעבד
                     // שוב" בהיסטוריה יוכל לייבא אותה מחדש מ-cally אם העיבוד
                     // ייכשל. ראה CallImportWorker.retryFromCally.

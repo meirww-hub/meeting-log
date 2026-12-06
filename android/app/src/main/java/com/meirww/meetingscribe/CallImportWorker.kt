@@ -177,6 +177,7 @@ class CallImportWorker(appContext: Context, params: WorkerParameters) :
                             // בלי כותרת - השרת מייצר כותרת לפי תוכן השיחה.
                             UploadWorker.KEY_TITLE to "",
                             UploadWorker.KEY_CLIENT_UPLOAD_ID to callKey,
+                            UploadWorker.KEY_IS_CALL_IMPORT to true,
                             // האורך שכבר נמדד למעלה - כך תג האורך והניקוי
                             // האוטומטי מסתמכים על השיחה עצמה ולא על סוף הדיבור.
                             UploadWorker.KEY_DURATION_SECONDS to (callSeconds ?: 0.0),
